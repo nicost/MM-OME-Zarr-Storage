@@ -1,7 +1,12 @@
 package org.micromanager.mmomezarr;
 
+import org.micromanager.mmomezarr.backend.ArrayBackend;
+import org.micromanager.mmomezarr.backend.ZarrJavaBackend;
+
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 
 /**
  * Configuration for a new {@link OMEZarrStorage} dataset.
@@ -46,6 +51,13 @@ public final class OMEZarrStorageConfig {
 
    /** Bounded size of the writer queue; a full queue applies back-pressure to producers. */
    private int savingQueueSize = 50;
+
+   /**
+    * Factory for the storage engine, given the dataset root. Defaults to the pure-Java
+    * zarr-java backend; swap in an alternative {@link ArrayBackend} (e.g. a native/tensorstore
+    * engine) without touching the storage logic.
+    */
+   private Function<Path, ArrayBackend> backendFactory = ZarrJavaBackend::new;
 
    public List<AxisInfo> getAxes() {
       return axes;
@@ -163,6 +175,18 @@ public final class OMEZarrStorageConfig {
 
    public OMEZarrStorageConfig savingQueueSize(int savingQueueSize) {
       this.savingQueueSize = savingQueueSize;
+      return this;
+   }
+
+   public Function<Path, ArrayBackend> getBackendFactory() {
+      return backendFactory;
+   }
+
+   public OMEZarrStorageConfig backendFactory(Function<Path, ArrayBackend> backendFactory) {
+      if (backendFactory == null) {
+         throw new IllegalArgumentException("backendFactory must not be null");
+      }
+      this.backendFactory = backendFactory;
       return this;
    }
 }

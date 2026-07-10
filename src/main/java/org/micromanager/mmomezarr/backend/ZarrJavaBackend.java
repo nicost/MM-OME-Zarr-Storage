@@ -9,8 +9,6 @@ import dev.zarr.zarrjava.v3.DataType;
 import dev.zarr.zarrjava.v3.codec.CodecBuilder;
 
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
@@ -83,6 +81,11 @@ public final class ZarrJavaBackend implements ArrayBackend {
    }
 
    @Override
+   public String getDtype(String arrayId) {
+      return array(arrayId).metadata.dataType.getValue();
+   }
+
+   @Override
    public synchronized void ensureShape(String arrayId, long[] minShape) throws Exception {
       Array array = array(arrayId);
       long[] current = array.metadata.shape;
@@ -112,7 +115,9 @@ public final class ZarrJavaBackend implements ArrayBackend {
    public Object readBlock(String arrayId, long[] offset, int[] blockShape) throws Exception {
       Array array = array(arrayId);
       ucar.ma2.Array data = array.read(offset, blockShape);
-      return data.copyTo1DJavaArray();
+      // read() returns a fresh canonical-order array, so this returns its backing storage
+      // directly instead of copying the whole plane (falls back to a copy if non-canonical).
+      return data.get1DJavaArray(data.getDataType());
    }
 
    @Override
@@ -134,7 +139,7 @@ public final class ZarrJavaBackend implements ArrayBackend {
       }
       byte[] bytes = new byte[buf.remaining()];
       buf.duplicate().get(bytes);
-      Map<String, Object> doc = MAPPER.readValue(new String(bytes, StandardCharsets.UTF_8), MAP_TYPE);
+      Map<String, Object> doc = MAPPER.readValue(bytes, MAP_TYPE);
       Object attrs = doc.get("attributes");
       if (attrs instanceof Map) {
          @SuppressWarnings("unchecked")

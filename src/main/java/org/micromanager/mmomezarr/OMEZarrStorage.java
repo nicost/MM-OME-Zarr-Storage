@@ -1,7 +1,6 @@
 package org.micromanager.mmomezarr;
 
 import org.micromanager.mmomezarr.backend.ArrayBackend;
-import org.micromanager.mmomezarr.backend.ZarrJavaBackend;
 import org.micromanager.mmomezarr.metadata.NgffMetadataBuilder;
 import org.micromanager.mmomezarr.metadata.PerImageMetadataStore;
 
@@ -113,7 +112,7 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
          throw new UncheckedIOException(e);
       }
 
-      this.backend = new ZarrJavaBackend(root);
+      this.backend = this.config.getBackendFactory().apply(root);
       this.perImageMeta = PerImageMetadataStore.createWritable(root);
 
       this.writingQueueMaxSize = this.config.getSavingQueueSize();
@@ -127,17 +126,23 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
 
    /** Open an existing dataset for reading. */
    public static OMEZarrStorage load(String dir) {
-      return new OMEZarrStorage(Paths.get(dir));
+      return load(dir, null);
    }
 
-   private OMEZarrStorage(Path root) {
+   /** Open an existing dataset for reading with a custom config (e.g. a different backend). */
+   public static OMEZarrStorage load(String dir, OMEZarrStorageConfig config) {
+      return new OMEZarrStorage(Paths.get(dir),
+            config == null ? new OMEZarrStorageConfig() : config);
+   }
+
+   private OMEZarrStorage(Path root, OMEZarrStorageConfig config) {
       this.readOnly = true;
       this.finished = true;
       this.root = root;
       this.name = root.getFileName().toString();
       this.uniqueAcqName = this.name;
-      this.config = new OMEZarrStorageConfig();
-      this.backend = new ZarrJavaBackend(root);
+      this.config = config;
+      this.backend = config.getBackendFactory().apply(root);
       this.perImageMeta = PerImageMetadataStore.openReadOnly(root);
       // A reopened dataset is read-only for its source images, but lower-resolution pyramid
       // levels may still be added on demand (e.g. when a viewer zooms out on a large mosaic),
@@ -201,9 +206,11 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
          throw new IllegalStateException("Dataset is not writable.");
       }
       rethrowIfWriteFailed();
-      synchronized (this) {
-         if (!layoutResolved) {
-            resolveLayout(axes, rgb, bitDepth, imageWidth, imageHeight);
+      if (!layoutResolved) {
+         synchronized (this) {
+            if (!layoutResolved) {
+               resolveLayout(axes, rgb, bitDepth, imageWidth, imageHeight);
+            }
          }
       }
       final PixelType pt = pixelType;
@@ -211,48 +218,38 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
       final String axesKey = AxesKey.serialize(axesCopy);
       final int posIndex = multiPosition ? AxesKey.intValue(axesCopy, config.getPositionAxis(), 0) : 0;
 
-      // Record per-image metadata synchronously (readable immediately).
-      perImageMeta.put(axesKey, axesCopy, metadataJson);
+      // Record per-image metadata in memory synchronously (readable immediately); the flushed
+      // sidecar append happens on the writer thread.
+      perImageMeta.put(axesKey, metadataJson);
 
-      // Determine which levels to write and precompute their pixels.
-      final List<Integer> levels = new ArrayList<>();
-      final Map<Integer, Object> levelPix = new LinkedHashMap<>();
-      if (explicitLevel >= 0) {
-         levels.add(explicitLevel);
-         levelPix.put(explicitLevel, pixels);
-      } else {
-         levels.add(0);
-         levelPix.put(0, pixels);
-         if (config.isAutoDownsample()) {
-            Object cur = pixels;
-            int w = imageWidth;
-            int h = imageHeight;
-            for (int l = 1; l < numResLevels; l++) {
-               cur = Downsampler.downsample(cur, w, h, pt);
-               w = Downsampler.downWidth(w);
-               h = Downsampler.downHeight(h);
-               levels.add(l);
-               levelPix.put(l, cur);
-            }
-         }
-      }
+      // Levels this write will produce. Downsampled pixels are computed on the writer thread,
+      // keeping putImage latency on the acquisition thread minimal; until they are written,
+      // reads of the higher levels are synthesized on demand from the pending base image.
+      final int firstLevel = explicitLevel >= 0 ? explicitLevel : 0;
+      final int lastLevel = explicitLevel >= 0 ? explicitLevel
+            : (config.isAutoDownsample() ? numResLevels - 1 : 0);
 
-      // Register pending + key indices synchronously.
-      for (int level : levels) {
-         int lw = levelWidth(level);
-         int lh = levelHeight(level);
-         EssentialImageMetadata em =
-               new EssentialImageMetadata(lw, lh, pt.bitDepth(), false);
-         pending.put(pendingKey(level, axesKey), new PendingImage(levelPix.get(level), em));
+      EssentialImageMetadata em = new EssentialImageMetadata(
+            levelWidth(firstLevel), levelHeight(firstLevel), pt.bitDepth(), false);
+      pending.put(pendingKey(firstLevel, axesKey), new PendingImage(pixels, em));
+      for (int level = firstLevel; level <= lastLevel; level++) {
          keysByLevel.computeIfAbsent(level, k -> ConcurrentHashMap.newKeySet()).add(axesKey);
       }
 
       return submitWrite(() -> {
          ensurePositionInitialized(posIndex);
-         for (int level : levels) {
-            writeLevel(posIndex, level, axesCopy, levelPix.get(level));
-            pending.remove(pendingKey(level, axesKey));
+         Object cur = pixels;
+         int w = levelWidth(firstLevel);
+         int h = levelHeight(firstLevel);
+         writeLevel(posIndex, firstLevel, axesCopy, cur);
+         for (int level = firstLevel + 1; level <= lastLevel; level++) {
+            cur = Downsampler.downsample(cur, w, h, pt);
+            w = Downsampler.downWidth(w);
+            h = Downsampler.downHeight(h);
+            writeLevel(posIndex, level, axesCopy, cur);
          }
+         perImageMeta.append(axesCopy, metadataJson);
+         pending.remove(pendingKey(firstLevel, axesKey));
          return null;
       });
    }
@@ -352,11 +349,42 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
       if (p != null) {
          return new OMEZarrImage(p.pix, perImageMeta.get(axesKey));
       }
-      Object pix = readPlane(posIndexOf(axes), level, axes);
+      Object pix = pendingDownsampled(axesKey, level);
+      if (pix == null) {
+         pix = readPlane(posIndexOf(axes), level, axes);
+      }
       if (pix == null) {
          return null;
       }
       return new OMEZarrImage(pix, perImageMeta.get(axesKey));
+   }
+
+   /**
+    * While a base image is still queued, its auto-downsampled pyramid levels do not exist yet
+    * (they are computed on the writer thread); synthesize them on demand so every registered
+    * level stays readable the instant the image is queued. Returns null when not applicable.
+    */
+   private Object pendingDownsampled(String axesKey, int level) {
+      if (level <= 0) {
+         return null;
+      }
+      Set<String> keys = keysByLevel.get(level);
+      if (keys == null || !keys.contains(axesKey)) {
+         return null;
+      }
+      PendingImage base = pending.get(pendingKey(0, axesKey));
+      if (base == null) {
+         return null;
+      }
+      Object pix = base.pix;
+      int w = base.essential.getWidth();
+      int h = base.essential.getHeight();
+      for (int l = 0; l < level; l++) {
+         pix = Downsampler.downsample(pix, w, h, pixelType);
+         w = Downsampler.downWidth(w);
+         h = Downsampler.downHeight(h);
+      }
+      return pix;
    }
 
    @Override
@@ -573,6 +601,15 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
             throw e;
          }
       });
+      try {
+         writingQueue.put(ft); // blocks when full => back-pressure
+      } catch (InterruptedException e) {
+         Thread.currentThread().interrupt();
+         throw new RuntimeException("Interrupted while queueing write", e);
+      }
+      // One runner per queued task; enqueue-then-submit so a failed enqueue can never leave a
+      // runner blocked forever on an empty queue (and the caller never holds a Future that
+      // will never run).
       writeExecutor.submit(() -> {
          try {
             writingQueue.take().run();
@@ -580,11 +617,6 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
             Thread.currentThread().interrupt();
          }
       });
-      try {
-         writingQueue.put(ft); // blocks when full => back-pressure
-      } catch (InterruptedException e) {
-         Thread.currentThread().interrupt();
-      }
       return ft;
    }
 
@@ -813,7 +845,7 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
       long[] shape = backend.getShape(arrayId);
       this.fullHeight = (int) shape[shape.length - 2];
       this.fullWidth = (int) shape[shape.length - 1];
-      this.pixelType = dtypeToPixelType(rel);
+      this.pixelType = PixelType.fromZarrDtype(backend.getDtype(arrayId));
 
       // Recover the base pixel size and spatial unit from the existing level-0 transform so that
       // re-emitting the multiscales metadata (when adding levels on reopen) preserves calibration.
@@ -862,44 +894,16 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
    }
 
    private void rebuildKeyIndexFromSidecar() {
-      // The sidecar holds every recorded image. Each was written at every already-existing level
+      // The sidecar (already parsed by PerImageMetadataStore on open — no need to re-read the
+      // file) holds every recorded image. Each was written at every already-existing level
       // during acquisition, so seed the key set at all current levels; this lets a reopened
       // dataset back-fill a newly requested level from the level below it.
-      Set<String> keys = ConcurrentHashMap.newKeySet();
-      for (Map<String, Object> axes : perImageMeta == null
-            ? java.util.Collections.<Map<String, Object>>emptyList()
-            : readAllAxesFromSidecar()) {
-         keys.add(AxesKey.serialize(axes));
-      }
+      Set<String> recorded = perImageMeta.keySet();
       for (int level = 0; level < Math.max(1, numResLevels); level++) {
-         keysByLevel.put(level, ConcurrentHashMap.newKeySet());
-         keysByLevel.get(level).addAll(keys);
+         Set<String> keys = ConcurrentHashMap.newKeySet();
+         keys.addAll(recorded);
+         keysByLevel.put(level, keys);
       }
-   }
-
-   private List<Map<String, Object>> readAllAxesFromSidecar() {
-      List<Map<String, Object>> out = new ArrayList<>();
-      Path file = root.resolve("ome-metadata.ndjson");
-      if (!Files.exists(file)) {
-         return out;
-      }
-      try {
-         for (String line : Files.readAllLines(file)) {
-            if (line.trim().isEmpty()) {
-               continue;
-            }
-            Map<String, Object> obj = JsonUtil.parseObject(line);
-            Object axes = obj.get("axes");
-            if (axes instanceof Map) {
-               @SuppressWarnings("unchecked")
-               Map<String, Object> m = (Map<String, Object>) axes;
-               out.add(m);
-            }
-         }
-      } catch (IOException e) {
-         throw new UncheckedIOException(e);
-      }
-      return out;
    }
 
    private String firstPositionGroup() throws IOException {
@@ -912,23 +916,6 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
                .findFirst()
                .orElse(null);
       }
-   }
-
-   private PixelType dtypeToPixelType(String rel) throws Exception {
-      Map<String, Object> zj = readArrayZarrJson(rel);
-      String dtype = String.valueOf(zj.get("data_type"));
-      switch (dtype) {
-         case "uint8":   return PixelType.GRAY8;
-         case "uint16":  return PixelType.GRAY16;
-         case "float32": return PixelType.GRAY32;
-         default:        return PixelType.GRAY16;
-      }
-   }
-
-   private Map<String, Object> readArrayZarrJson(String rel) throws IOException {
-      Path zj = root.resolve(rel).resolve("zarr.json");
-      return JsonUtil.parseObject(new String(Files.readAllBytes(zj),
-            java.nio.charset.StandardCharsets.UTF_8));
    }
 
    private static DimensionType ngffToType(String ngff) {

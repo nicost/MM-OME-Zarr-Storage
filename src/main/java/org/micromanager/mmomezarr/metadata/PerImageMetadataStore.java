@@ -3,6 +3,7 @@ package org.micromanager.mmomezarr.metadata;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -10,8 +11,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.List;
+import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -19,9 +21,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * ({@code ome-metadata.ndjson}): one line {@code {"axes":{...},"meta":<json>}} per image.
  *
  * <p>An in-memory {@code axesKey -> metadataJson} map is the source of truth for reads and is
- * updated synchronously as images are recorded, so metadata is readable the instant an image
- * is queued (mirroring NDTiffStorage's separate index sidecar). The file is append-only, which
- * keeps it crash-tolerant and safe to tail while writing.
+ * updated synchronously (via {@link #put}) as images are recorded, so metadata is readable the
+ * instant an image is queued (mirroring NDTiffStorage's separate index sidecar). The file
+ * append ({@link #append}) is done separately — on the storage's writer thread — so JSON
+ * validation and the flushed disk write never add latency to the acquisition thread. The file
+ * is append-only, which keeps it crash-tolerant and safe to tail while writing.
  */
 public final class PerImageMetadataStore implements AutoCloseable {
 
@@ -60,25 +64,36 @@ public final class PerImageMetadataStore implements AutoCloseable {
    }
 
    /**
-    * Record per-image metadata.
+    * Record per-image metadata in the in-memory index (readable immediately). Call
+    * {@link #append} afterwards — typically from the writer thread — to persist it.
     *
     * @param axesKey      canonical serialized axes key
+    * @param metadataJson per-image metadata JSON (may be null)
+    */
+   public void put(String axesKey, String metadataJson) {
+      byKey.put(axesKey, metadataJson == null ? "null" : metadataJson);
+   }
+
+   /**
+    * Append one NDJSON line to the sidecar. Safe to call from a single writer thread while
+    * readers use {@link #get}; no-op in read-only mode.
+    *
     * @param axes         the axes map (stored for round-trip)
     * @param metadataJson per-image metadata JSON (may be null)
     */
-   public synchronized void put(String axesKey, Map<String, Object> axes, String metadataJson) {
-      byKey.put(axesKey, metadataJson == null ? "null" : metadataJson);
-      if (writer != null) {
-         try {
-            Map<String, Object> line = new java.util.LinkedHashMap<>();
-            line.put("axes", axes);
-            line.put("meta", metadataJson == null ? null : MAPPER.readTree(metadataJson));
-            writer.write(MAPPER.writeValueAsString(line));
-            writer.newLine();
-            writer.flush();
-         } catch (IOException e) {
-            throw new UncheckedIOException(e);
-         }
+   public synchronized void append(Map<String, Object> axes, String metadataJson) {
+      if (writer == null) {
+         return;
+      }
+      try {
+         Map<String, Object> line = new java.util.LinkedHashMap<>();
+         line.put("axes", axes);
+         line.put("meta", metadataJson == null ? null : MAPPER.readTree(metadataJson));
+         writer.write(MAPPER.writeValueAsString(line));
+         writer.newLine();
+         writer.flush();
+      } catch (IOException e) {
+         throw new UncheckedIOException(e);
       }
    }
 
@@ -92,13 +107,18 @@ public final class PerImageMetadataStore implements AutoCloseable {
       return byKey.containsKey(axesKey);
    }
 
+   /** Unmodifiable view of every recorded axes key (serialized form). */
+   public Set<String> keySet() {
+      return Collections.unmodifiableSet(byKey.keySet());
+   }
+
    private void load() {
       if (!Files.exists(file)) {
          return;
       }
-      try {
-         List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
-         for (String raw : lines) {
+      try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+         String raw;
+         while ((raw = reader.readLine()) != null) {
             if (raw.trim().isEmpty()) {
                continue;
             }

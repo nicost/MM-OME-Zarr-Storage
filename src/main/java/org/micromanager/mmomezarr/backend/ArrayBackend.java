@@ -38,6 +38,9 @@ public interface ArrayBackend extends AutoCloseable {
 
    long[] getShape(String arrayId);
 
+   /** Zarr dtype string of an open array (same form as passed to {@link #createArray}). */
+   String getDtype(String arrayId);
+
    /** Grow the array so every dimension is at least {@code minShape}; no-op if already big enough. */
    void ensureShape(String arrayId, long[] minShape) throws Exception;
 

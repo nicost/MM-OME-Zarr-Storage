@@ -61,6 +61,22 @@ public enum PixelType {
       throw new IllegalArgumentException("Unsupported bit depth: " + bitDepth);
    }
 
+   /**
+    * Resolve a pixel type from a Zarr dtype string (e.g. {@code "uint16"}).
+    *
+    * @throws IllegalArgumentException for dtypes this library cannot represent, rather than
+    *         silently mis-reading the data
+    */
+   public static PixelType fromZarrDtype(String dtype) {
+      for (PixelType t : values()) {
+         if (t.zarrDtype.equals(dtype)) {
+            return t;
+         }
+      }
+      throw new IllegalArgumentException("Unsupported Zarr dtype: " + dtype
+            + " (supported: uint8, uint16, float32)");
+   }
+
    /** Number of pixels represented by a primitive pixel array of this type. */
    public int pixelCount(Object pixels) {
       switch (this) {

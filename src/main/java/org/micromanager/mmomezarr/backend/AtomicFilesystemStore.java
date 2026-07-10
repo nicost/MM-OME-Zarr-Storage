@@ -7,10 +7,12 @@ import dev.zarr.zarrjava.store.StoreHandle;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.stream.Stream;
 
 /**
@@ -76,9 +78,12 @@ public final class AtomicFilesystemStore implements Store.ListableStore {
          Path tmp = target.resolveSibling(target.getFileName() + ".tmp-"
                + Long.toHexString(System.nanoTime()));
          ByteBuffer dup = value.duplicate();
-         byte[] bytes = new byte[dup.remaining()];
-         dup.get(bytes);
-         Files.write(tmp, bytes);
+         try (FileChannel ch = FileChannel.open(tmp,
+               StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            while (dup.hasRemaining()) {
+               ch.write(dup);
+            }
+         }
          try {
             Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
          } catch (AtomicMoveNotSupportedException e) {

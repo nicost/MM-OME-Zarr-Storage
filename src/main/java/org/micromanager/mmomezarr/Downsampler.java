@@ -39,27 +39,34 @@ public final class Downsampler {
       }
    }
 
+   // Each variant averages the branch-free 2x2 interior in a tight inner loop and handles the
+   // odd right column / bottom row separately, rather than bounds-checking every source pixel.
+
    private static byte[] downsample8(byte[] src, int w, int h, int dw, int dh) {
       byte[] out = new byte[dw * dh];
-      for (int dy = 0; dy < dh; dy++) {
-         for (int dx = 0; dx < dw; dx++) {
-            int sum = 0;
-            int n = 0;
-            for (int oy = 0; oy < 2; oy++) {
-               int sy = dy * 2 + oy;
-               if (sy >= h) {
-                  continue;
-               }
-               for (int ox = 0; ox < 2; ox++) {
-                  int sx = dx * 2 + ox;
-                  if (sx >= w) {
-                     continue;
-                  }
-                  sum += src[sy * w + sx] & 0xFF;
-                  n++;
-               }
-            }
-            out[dy * dw + dx] = (byte) (sum / n);
+      int fullW = w & ~1;
+      int fullH = h & ~1;
+      for (int dy = 0; dy < fullH / 2; dy++) {
+         int r0 = (dy * 2) * w;
+         int r1 = r0 + w;
+         int o = dy * dw;
+         for (int sx = 0; sx < fullW; sx += 2) {
+            int sum = (src[r0 + sx] & 0xFF) + (src[r0 + sx + 1] & 0xFF)
+                  + (src[r1 + sx] & 0xFF) + (src[r1 + sx + 1] & 0xFF);
+            out[o++] = (byte) (sum / 4);
+         }
+         if (fullW < w) {
+            out[o] = (byte) (((src[r0 + fullW] & 0xFF) + (src[r1 + fullW] & 0xFF)) / 2);
+         }
+      }
+      if (fullH < h) {
+         int r0 = fullH * w;
+         int o = (dh - 1) * dw;
+         for (int sx = 0; sx < fullW; sx += 2) {
+            out[o++] = (byte) (((src[r0 + sx] & 0xFF) + (src[r0 + sx + 1] & 0xFF)) / 2);
+         }
+         if (fullW < w) {
+            out[o] = src[r0 + fullW];
          }
       }
       return out;
@@ -67,25 +74,29 @@ public final class Downsampler {
 
    private static short[] downsample16(short[] src, int w, int h, int dw, int dh) {
       short[] out = new short[dw * dh];
-      for (int dy = 0; dy < dh; dy++) {
-         for (int dx = 0; dx < dw; dx++) {
-            int sum = 0;
-            int n = 0;
-            for (int oy = 0; oy < 2; oy++) {
-               int sy = dy * 2 + oy;
-               if (sy >= h) {
-                  continue;
-               }
-               for (int ox = 0; ox < 2; ox++) {
-                  int sx = dx * 2 + ox;
-                  if (sx >= w) {
-                     continue;
-                  }
-                  sum += src[sy * w + sx] & 0xFFFF;
-                  n++;
-               }
-            }
-            out[dy * dw + dx] = (short) (sum / n);
+      int fullW = w & ~1;
+      int fullH = h & ~1;
+      for (int dy = 0; dy < fullH / 2; dy++) {
+         int r0 = (dy * 2) * w;
+         int r1 = r0 + w;
+         int o = dy * dw;
+         for (int sx = 0; sx < fullW; sx += 2) {
+            int sum = (src[r0 + sx] & 0xFFFF) + (src[r0 + sx + 1] & 0xFFFF)
+                  + (src[r1 + sx] & 0xFFFF) + (src[r1 + sx + 1] & 0xFFFF);
+            out[o++] = (short) (sum / 4);
+         }
+         if (fullW < w) {
+            out[o] = (short) (((src[r0 + fullW] & 0xFFFF) + (src[r1 + fullW] & 0xFFFF)) / 2);
+         }
+      }
+      if (fullH < h) {
+         int r0 = fullH * w;
+         int o = (dh - 1) * dw;
+         for (int sx = 0; sx < fullW; sx += 2) {
+            out[o++] = (short) (((src[r0 + sx] & 0xFFFF) + (src[r0 + sx + 1] & 0xFFFF)) / 2);
+         }
+         if (fullW < w) {
+            out[o] = src[r0 + fullW];
          }
       }
       return out;
@@ -93,25 +104,29 @@ public final class Downsampler {
 
    private static float[] downsample32(float[] src, int w, int h, int dw, int dh) {
       float[] out = new float[dw * dh];
-      for (int dy = 0; dy < dh; dy++) {
-         for (int dx = 0; dx < dw; dx++) {
-            double sum = 0;
-            int n = 0;
-            for (int oy = 0; oy < 2; oy++) {
-               int sy = dy * 2 + oy;
-               if (sy >= h) {
-                  continue;
-               }
-               for (int ox = 0; ox < 2; ox++) {
-                  int sx = dx * 2 + ox;
-                  if (sx >= w) {
-                     continue;
-                  }
-                  sum += src[sy * w + sx];
-                  n++;
-               }
-            }
-            out[dy * dw + dx] = (float) (sum / n);
+      int fullW = w & ~1;
+      int fullH = h & ~1;
+      for (int dy = 0; dy < fullH / 2; dy++) {
+         int r0 = (dy * 2) * w;
+         int r1 = r0 + w;
+         int o = dy * dw;
+         for (int sx = 0; sx < fullW; sx += 2) {
+            double sum = (double) src[r0 + sx] + src[r0 + sx + 1]
+                  + src[r1 + sx] + src[r1 + sx + 1];
+            out[o++] = (float) (sum / 4);
+         }
+         if (fullW < w) {
+            out[o] = (float) (((double) src[r0 + fullW] + src[r1 + fullW]) / 2);
+         }
+      }
+      if (fullH < h) {
+         int r0 = fullH * w;
+         int o = (dh - 1) * dw;
+         for (int sx = 0; sx < fullW; sx += 2) {
+            out[o++] = (float) (((double) src[r0 + sx] + src[r0 + sx + 1]) / 2);
+         }
+         if (fullW < w) {
+            out[o] = src[r0 + fullW];
          }
       }
       return out;
