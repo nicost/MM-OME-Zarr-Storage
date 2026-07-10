@@ -139,9 +139,16 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
       this.config = new OMEZarrStorageConfig();
       this.backend = new ZarrJavaBackend(root);
       this.perImageMeta = PerImageMetadataStore.openReadOnly(root);
-      this.writeExecutor = null;
-      this.writingQueue = null;
-      this.writingQueueMaxSize = 0;
+      // A reopened dataset is read-only for its source images, but lower-resolution pyramid
+      // levels may still be added on demand (e.g. when a viewer zooms out on a large mosaic),
+      // so it needs a live writer queue just like a fresh dataset.
+      this.writingQueueMaxSize = this.config.getSavingQueueSize();
+      this.writingQueue = new LinkedBlockingQueue<>(writingQueueMaxSize);
+      this.writeExecutor = Executors.newSingleThreadExecutor(r -> {
+         Thread t = new Thread(r, "OMEZarr writing executor");
+         t.setDaemon(true);
+         return t;
+      });
       String summary = null;
       try {
          Map<String, Object> rootAttrs = backend.readGroupJson("");
@@ -288,8 +295,11 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
 
    @Override
    public synchronized void setMaxResolutionLevel(int newNumLevels) {
-      if (readOnly) {
-         throw new IllegalStateException("Dataset is read-only.");
+      // Adding pyramid levels only writes derived (downsampled) data, so it is permitted even on a
+      // reopened, otherwise read-only dataset (new source images are still rejected by putImage).
+      // Requires a resolved layout to know the axes/pixel type to downsample.
+      if (!layoutResolved) {
+         return;
       }
       if (newNumLevels <= numResLevels) {
          return;
@@ -805,21 +815,66 @@ public final class OMEZarrStorage implements MultiresOMEZarrAPI {
       this.fullWidth = (int) shape[shape.length - 1];
       this.pixelType = dtypeToPixelType(rel);
 
-      // Rebuild the level-0 key index from the per-image metadata sidecar.
+      // Recover the base pixel size and spatial unit from the existing level-0 transform so that
+      // re-emitting the multiscales metadata (when adding levels on reopen) preserves calibration.
+      recoverSpatialCalibration(datasets, axesList);
+
+      // Rebuild the key index from the per-image metadata sidecar. Every recorded image exists at
+      // every already-written level, so seed all of them (back-filling a new level reads level-1).
       rebuildKeyIndexFromSidecar();
+
+      // Mark existing positions initialized WITHOUT recreating their arrays (they are on disk and
+      // opened lazily), so setMaxResolutionLevel can back-fill new levels for them on reopen.
+      if (multiPosition) {
+         try (java.util.stream.Stream<Path> s = Files.list(root)) {
+            s.filter(Files::isDirectory)
+                  .map(p -> p.getFileName().toString())
+                  .filter(n -> n.chars().allMatch(Character::isDigit))
+                  .filter(n -> Files.exists(root.resolve(n).resolve("zarr.json")))
+                  .forEach(n -> initializedPositions.add(Integer.parseInt(n)));
+         }
+      } else {
+         initializedPositions.add(0);
+      }
       this.layoutResolved = true;
    }
 
+   /** Recover base pixel size (y,x) and spatial unit from the loaded multiscales, into config. */
+   private void recoverSpatialCalibration(List<Map<String, Object>> datasets,
+                                          List<Map<String, Object>> axesList) {
+      try {
+         @SuppressWarnings("unchecked")
+         List<Map<String, Object>> cts =
+               (List<Map<String, Object>>) datasets.get(0).get("coordinateTransformations");
+         @SuppressWarnings("unchecked")
+         List<Number> scale = (List<Number>) cts.get(0).get("scale");
+         double py = scale.get(scale.size() - 2).doubleValue();
+         double px = scale.get(scale.size() - 1).doubleValue();
+         String unit = config.getSpatialUnit();
+         Object u = axesList.get(axesList.size() - 2).get("unit");
+         if (u != null) {
+            unit = String.valueOf(u);
+         }
+         config.pixelSize(py, px).spatialUnit(unit);
+      } catch (Exception ignore) {
+         // Keep defaults if the transform is missing or malformed.
+      }
+   }
+
    private void rebuildKeyIndexFromSidecar() {
-      // The sidecar holds every recorded image; treat them all as present at level 0.
-      // (Higher levels are checked lazily against array bounds during reads.)
-      Set<String> level0 = ConcurrentHashMap.newKeySet();
+      // The sidecar holds every recorded image. Each was written at every already-existing level
+      // during acquisition, so seed the key set at all current levels; this lets a reopened
+      // dataset back-fill a newly requested level from the level below it.
+      Set<String> keys = ConcurrentHashMap.newKeySet();
       for (Map<String, Object> axes : perImageMeta == null
             ? java.util.Collections.<Map<String, Object>>emptyList()
             : readAllAxesFromSidecar()) {
-         level0.add(AxesKey.serialize(axes));
+         keys.add(AxesKey.serialize(axes));
       }
-      keysByLevel.put(0, level0);
+      for (int level = 0; level < Math.max(1, numResLevels); level++) {
+         keysByLevel.put(level, ConcurrentHashMap.newKeySet());
+         keysByLevel.get(level).addAll(keys);
+      }
    }
 
    private List<Map<String, Object>> readAllAxesFromSidecar() {
