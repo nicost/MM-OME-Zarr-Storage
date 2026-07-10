@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0
+             https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>org.micromanager</groupId>
+  <artifactId>MM-OME-Zarr-Storage</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+  <packaging>jar</packaging>
+
+  <name>MM-OME-Zarr-Storage</name>
+  <description>High-performance streaming OME-Zarr (OME-NGFF v0.5 / Zarr v3) writer and
+    reader with multiscale pyramid support and concurrent read-while-write. Modeled on
+    NDTiffStorage; no dependency on Micro-Manager.</description>
+
+  <properties>
+    <!-- Target Java 8 so the jar is usable from the Micro-Manager build (which is Java 8).
+         The source uses no Java 9+ APIs, and all dependencies (zarr-java, cdm-core, jackson)
+         are Java 8 bytecode. -->
+    <maven.compiler.release>8</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <junit.version>5.10.2</junit.version>
+    <jackson.version>2.17.1</jackson.version>
+  </properties>
+
+  <dependencies>
+
+    <!-- Zarr v3 read/write engine (pure Java) -->
+    <dependency>
+      <groupId>dev.zarr</groupId>
+      <artifactId>zarr-java</artifactId>
+      <version>0.0.4</version>
+    </dependency>
+
+    <!-- JSON (de)serialization for OME-NGFF attributes and metadata sidecars -->
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+      <version>${jackson.version}</version>
+    </dependency>
+
+    <!-- Testing -->
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>${junit.version}</version>
+      <scope>test</scope>
+    </dependency>
+
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.11.0</version>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.2.5</version>
+      </plugin>
+
+      <!--
+        Produces an additional self-contained "-all" jar bundling every runtime dependency
+        (zarr-java, cdm-core, jackson, blosc, zstd, ...). This is what gets vendored into
+        Micro-Manager's 3rdpartypublic/classext so the Ant/Ivy build resolves a single
+        artifact with no transitive-dependency configuration (some deps, e.g. edu.ucar:cdm-core,
+        are not on Maven Central). Build with: mvn package
+      -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <version>3.5.1</version>
+        <executions>
+          <execution>
+            <phase>package</phase>
+            <goals><goal>shade</goal></goals>
+            <configuration>
+              <shadedArtifactAttached>true</shadedArtifactAttached>
+              <shadedClassifierName>all</shadedClassifierName>
+              <createDependencyReducedPom>false</createDependencyReducedPom>
+              <filters>
+                <filter>
+                  <artifact>*:*</artifact>
+                  <excludes>
+                    <exclude>META-INF/*.SF</exclude>
+                    <exclude>META-INF/*.DSA</exclude>
+                    <exclude>META-INF/*.RSA</exclude>
+                    <exclude>module-info.class</exclude>
+                  </excludes>
+                </filter>
+              </filters>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+
+</project>
