@@ -58,6 +58,20 @@
       <groupId>dev.zarr</groupId>
       <artifactId>zarr-java</artifactId>
       <version>0.0.4</version>
+      <!-- zarr-java pulls in the AWS SDK for its optional S3Store backend, which this library
+           never uses (it uses FilesystemStore only). Excluding it here keeps the AWS SDK
+           (~15 MB) off every downstream consumer's classpath. S3Store.class remains in the
+           zarr-java jar but is never loaded, so its unresolved AWS references are inert. -->
+      <exclusions>
+        <exclusion>
+          <groupId>com.amazonaws</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>software.amazon.ion</groupId>
+          <artifactId>ion-java</artifactId>
+        </exclusion>
+      </exclusions>
     </dependency>
 
     <!-- JSON (de)serialization for OME-NGFF attributes and metadata sidecars -->
